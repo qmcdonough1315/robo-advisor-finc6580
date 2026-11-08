@@ -480,10 +480,11 @@ def _mix_heading(title: str, caption: str) -> None:
     """Keep both donuts on one line by giving the text above them the same height."""
     st.markdown(
         (
-            "<div style='min-height: 8.5rem'>"
-            f"<p style='font-weight: 600; margin: 0 0 0.35rem 0'>{html.escape(title)}</p>"
+            "<div style='min-height: 8.5rem; color: var(--text-color, CanvasText)'>"
+            f"<p style='font-weight: 600; margin: 0 0 0.35rem 0; color: inherit'>{html.escape(title)}</p>"
             "<p style='margin: 0; min-height: 5.6rem; line-height: 1.4; "
-            "color: rgba(49, 51, 63, 0.6); font-size: 0.875rem'>"
+            "color: color-mix(in srgb, var(--text-color, currentColor) 82%, transparent); "
+            "font-size: 0.875rem'>"
             f"{html.escape(caption)}</p>"
             "</div>"
         ),
