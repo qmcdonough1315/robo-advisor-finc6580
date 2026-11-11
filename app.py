@@ -39,7 +39,7 @@ ILLUSTRATIVE_ASSET_RETURN = {
     "Cash/Short-Term": 0.020,
 }
 INFLATION_RATE = 0.025
-# Pre-retirement living-cost sketch. Retirement replaces this with the drawdown percent.
+# Pre-retirement living-cost sketch. Retirement replaces this with the dollar spending target.
 PRE_RETIREMENT_SPENDING = 0.04
 
 GOAL_TO_ENGINE = {
@@ -58,6 +58,7 @@ DEFAULTS: dict[str, InputValue] = {
     "savings_growth_rate": 0,
     "inflation_percent": 2.5,
     "life_expectancy": 95,
+    "desired_retirement_spending": 60_000,
     "retirement_drawdown": 4,
     "two_goal": False,
     "house_timeline": 2,
@@ -69,7 +70,8 @@ DEFAULTS: dict[str, InputValue] = {
 }
 
 # Pre-retirement risk stays 3. Post-retirement risk defaults to 2.
-# Life expectancy 95 and a 4% drawdown are the sidebar defaults.
+# Life expectancy 95. Desired retirement spending is the dollar target.
+# The drawdown percent stays on the sidebar and is not added to that target.
 PRESETS: dict[str, dict[str, InputValue]] = {
     "30-year-old saver": {
         "age": 30,
@@ -79,6 +81,7 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "savings_growth_rate": 0,
         "inflation_percent": 2.5,
         "life_expectancy": 95,
+        "desired_retirement_spending": 60_000,
         "retirement_drawdown": 4,
         "two_goal": True,
         "house_timeline": 2,
@@ -96,6 +99,7 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "savings_growth_rate": 0,
         "inflation_percent": 2.5,
         "life_expectancy": 95,
+        "desired_retirement_spending": 80_000,
         "retirement_drawdown": 4,
         "two_goal": False,
         "house_timeline": 2,
@@ -113,6 +117,7 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "savings_growth_rate": 0,
         "inflation_percent": 2.5,
         "life_expectancy": 95,
+        "desired_retirement_spending": 80_000,
         "retirement_drawdown": 4,
         "two_goal": False,
         "house_timeline": 2,
@@ -133,8 +138,8 @@ PRESET_NOTES = {
         "Retirement in 10 years, savings rate 20%. Charts run to life expectancy."
     ),
     "70-year-old retiree": (
-        "Already retired. Drawdown 4% of $2,000,000 is $80,000 a year "
-        "from now through life expectancy."
+        "Already retired. Desired spending of $80,000 a year is the target. "
+        "The 4% drawdown is separate and is not added to that amount."
     ),
 }
 
@@ -196,6 +201,7 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
     retirement_age = None if years_until is None else age + max(0, years_until)
     risk_score = calculate_risk_score(age, int(inputs["pre_retirement_risk"]), risk_horizon)
     drawdown = int(inputs["retirement_drawdown"]) / 100
+    desired_spending = int(inputs["desired_retirement_spending"])
     savings_rate = int(inputs["present_savings_rate"]) / 100
     inflation_rate = float(inputs["inflation_percent"]) / 100
     savings_growth = int(inputs["savings_growth_rate"]) / 100
@@ -248,6 +254,7 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
         "extra_outflows": extra,
         "retirement_year": retire_year,
         "retirement_drawdown": drawdown if retire_year is not None else None,
+        "retirement_spending": desired_spending if retire_year is not None else None,
     }
     frame = run_wealth_projection(**projection_kwargs)
     scenarios = run_monte_carlo(**projection_kwargs)
@@ -272,6 +279,9 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
         "reserve_dollars": reserve if inputs["two_goal"] else 0.0,
         "two_goal": bool(inputs["two_goal"]),
         "drawdown_percent": int(inputs["retirement_drawdown"]),
+        "desired_retirement_spending": desired_spending,
+        "retirement_confidence": float(scenarios.attrs["retirement_confidence"]),
+        "confidence_covers_retirement": bool(scenarios.attrs["confidence_covers_retirement"]),
         "inflation_percent": float(inputs["inflation_percent"]),
         "savings_growth_percent": int(inputs["savings_growth_rate"]),
     }
@@ -393,13 +403,24 @@ def render_sidebar() -> dict[str, InputValue]:
         house_timeline = int(st.session_state["house_timeline"])
         retirement_timeline = int(st.session_state["retirement_timeline"])
 
+    desired_retirement_spending = st.sidebar.number_input(
+        "Desired retirement spending ($/year)",
+        min_value=0,
+        max_value=1_000_000,
+        step=1_000,
+        help="Dollar amount withdrawn in the first year of retirement, then grown with inflation. This is the spending target.",
+        key="desired_retirement_spending",
+    )
     retirement_drawdown = st.sidebar.number_input(
         "Retirement drawdown (%)",
         min_value=0,
         max_value=10,
         step=1,
-        help="At retirement, annual spending becomes this percent of the portfolio at retirement age, then inflates through life expectancy.",
+        help="Separate from desired retirement spending. The projection does not add this percent on top of the dollar target.",
         key="retirement_drawdown",
+    )
+    st.sidebar.caption(
+        "Desired retirement spending is the dollar target. The drawdown percent is separate and is not added to that amount."
     )
 
     st.sidebar.header("Risk Tolerance")
@@ -426,6 +447,7 @@ def render_sidebar() -> dict[str, InputValue]:
         "savings_growth_rate": int(savings_growth_rate),
         "inflation_percent": float(inflation_percent),
         "life_expectancy": int(life_expectancy),
+        "desired_retirement_spending": int(desired_retirement_spending),
         "retirement_drawdown": int(retirement_drawdown),
         "two_goal": bool(two_goal),
         "house_timeline": int(house_timeline),
@@ -568,6 +590,18 @@ def render_summary(plan: dict[str, object]) -> None:
         nest_col.metric("Portfolio at retirement", retirement_text)
         end_col.metric(f"Portfolio at {end_name}", money(at_life))
         median_col.metric("Median outcome", money(median_at_end))
+        confidence = float(plan["retirement_confidence"])
+        st.metric("Retirement confidence", f"{confidence * 100:.0f}%")
+        if plan["confidence_covers_retirement"]:
+            rule = (
+                "Confidence is the percent of simulated paths whose balance stays at or above zero "
+                "at every age from retirement through life expectancy after the desired spending is withdrawn."
+            )
+        else:
+            rule = (
+                "Confidence is the percent of simulated paths that still have a positive balance at life expectancy."
+            )
+        st.caption(rule)
         st.caption(
             "Illustrative, not a forecast. Retirement age and both portfolio figures "
             f"come from the illustrated projection. Median outcome is the {MONTE_CARLO_MEDIAN_PERCENTILE}th "
@@ -630,7 +664,8 @@ def render_projection(inputs: dict[str, InputValue], plan: dict[str, object]) ->
         f"Pre-retirement return **{float(plan['return_rate']):.1%}**, "
         f"post-retirement return **{float(plan['post_return_rate']):.1%}**, "
         f"spending growth **{inflation_percent:.1f}%**, "
-        f"retirement drawdown **{plan['drawdown_percent']}%** of the portfolio at retirement age."
+        f"retirement spending target **{money(float(plan['desired_retirement_spending']))}** a year. "
+        f"The {plan['drawdown_percent']}% drawdown is separate and is not added to that amount."
     )
     if plan["retirement_age"] is None:
         reach = f"Both charts run from age {start_age} through {axis_end} ({years} years)."
@@ -749,8 +784,9 @@ def render_projection(inputs: dict[str, InputValue], plan: dict[str, object]) ->
         f"Before retirement, spending starts at {money(float(plan['pre_retirement_spending']))} "
         f"({PRE_RETIREMENT_SPENDING:.0%} of today's assets) and savings continue. "
         f"From retirement age through life expectancy, the portfolio withdraws "
-        f"{plan['drawdown_percent']}% of its retirement balance each year, inflated, "
-        "and that withdrawal is not offset by income."
+        f"{money(float(plan['desired_retirement_spending']))} in the first retirement year, then inflated, "
+        "and that withdrawal is not offset by income. "
+        f"The {plan['drawdown_percent']}% drawdown is not added to that dollar target."
     )
     st.caption(" ".join(notes))
 
@@ -764,20 +800,20 @@ def render_projection(inputs: dict[str, InputValue], plan: dict[str, object]) ->
 - **Inflation.** {inflation_percent:.1f}% spending growth. Pre-retirement spending and retirement withdrawals rise by this rate each year.
 - **Life expectancy.** Charts plot {years} years, from age {start_age} through {axis_end}.
 - **Before retirement.** Spending starts at {PRE_RETIREMENT_SPENDING:.0%} of today's assets. The savings rate stays at {present}% of income. Only the dollar contribution grows {plan["savings_growth_percent"]}% a year.
-- **Retirement drawdown.** {plan["drawdown_percent"]}% of the portfolio at the start of retirement, withdrawn every year after that and inflated through life expectancy. Savings growth stops there. Income does not offset those withdrawals.
+- **Retirement spending.** The dollar target, {money(float(plan["desired_retirement_spending"]))} in the first retirement year, then inflated through life expectancy. The {plan["drawdown_percent"]}% drawdown is separate and is not added to that amount. Savings growth stops at retirement. Income does not offset those withdrawals.
 - **Monte Carlo.** {MONTE_CARLO_PATHS} paths add normal noise with a {MONTE_CARLO_VOLATILITY:.0%} standard deviation around those returns. Worst, median, and best are the {MONTE_CARLO_WORST_PERCENTILE}th, {MONTE_CARLO_MEDIAN_PERCENTILE}th, and {MONTE_CARLO_BEST_PERCENTILE}th percentiles at each age. Seed {MONTE_CARLO_SEED}. Illustrative, not a forecast.
             """
         )
 
 
 def main() -> None:
-    st.set_page_config(page_title="Robo-Advisor", layout="wide")
+    st.set_page_config(page_title="Plan for the Future", layout="wide")
     for key, value in DEFAULTS.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
-    st.title("Robo-Advisor")
-    st.subheader("Illustrative allocation and wealth projection from your inputs")
+    st.title("Plan for the Future")
+    st.subheader("An illustrative planning tool for saving, investing, and retirement spending")
     st.caption(
         "Disclaimer: Classroom-style illustration with made-up returns and a simplified "
         "savings rule. It is not financial, investment, tax, or retirement advice, and it is not a forecast."

@@ -303,6 +303,7 @@ def run_wealth_projection(
     retirement_drawdown=None,
     savings_growth_rate=0.0,
     retirement_return_rate=None,
+    retirement_spending=None,
 ) -> pd.DataFrame:
     """Project accumulation and decumulation year by year.
 
@@ -328,15 +329,17 @@ def run_wealth_projection(
     a drawdown (a negative Contributions/Drawdowns).
 
     ``retirement_year``, when set, is the first year (1..years) of
-    retirement spending. The base is ``retirement_drawdown`` times the
+    retirement spending. If ``retirement_spending`` is set, that dollar
+    amount is the withdrawal target and the drawdown percent is not added
+    to it. Otherwise the base is ``retirement_drawdown`` times the
     portfolio at the start of that year (the balance saved up to retirement
     age). That dollar amount is withdrawn in the retirement year and then
     inflated each following year through the end of the projection.
     The withdrawal comes out of the portfolio and is not offset by income.
     Planned savings, and savings growth, stop once retirement spending
     starts. If ``retirement_year`` is past ``years``, retirement simply
-    does not fall inside this projection. Omit both arguments for the
-    original path.
+    does not fall inside this projection. Omit the retirement arguments for
+    the original path.
 
     ``retirement_return_rate``, when set with a retirement year inside the
     projection, replaces ``return_rate`` from that year through the end.
@@ -409,6 +412,12 @@ def run_wealth_projection(
             if draw_rate < 0.0 or draw_rate > 1.0:
                 raise ValueError("retirement_drawdown must be a fraction from 0 to 1")
 
+    spending_target: float | None = None
+    if retirement_spending is not None:
+        spending_target = _as_float("retirement_spending", retirement_spending)
+        if spending_target < 0.0:
+            raise ValueError("retirement_spending must be >= 0")
+
     retirement_growth: float | None = None
     if retire_at is not None and retirement_return_rate is not None:
         retirement_growth = _as_float("retirement_return_rate", retirement_return_rate)
@@ -424,7 +433,11 @@ def run_wealth_projection(
     for year in range(1, n_years + 1):
         if retire_at is not None and year >= retire_at:
             if retirement_base is None:
-                retirement_base = draw_rate * portfolio
+                # A dollar target replaces the percent. The two are not added.
+                if spending_target is not None:
+                    retirement_base = spending_target
+                else:
+                    retirement_base = draw_rate * portfolio
             spending = retirement_base * (1.0 + inflation) ** (year - retire_at)
             # The retirement withdrawal comes out of the portfolio through
             # the last projected year. Income does not offset it.
@@ -491,13 +504,14 @@ def run_monte_carlo(
     retirement_drawdown=None,
     savings_growth_rate=0.0,
     retirement_return_rate=None,
+    retirement_spending=None,
     n_paths=MONTE_CARLO_PATHS,
     volatility=MONTE_CARLO_VOLATILITY,
     seed=MONTE_CARLO_SEED,
 ) -> pd.DataFrame:
     """Project many noisy copies of :func:`run_wealth_projection`.
 
-    Cash flows, the retirement drawdown, savings growth, and any extra
+    Cash flows, retirement spending, savings growth, and any extra
     outflows follow that function. The only change is the return: each
     path and year draws an independent normal shock with mean 0 and
     standard deviation ``volatility``, adds it to that year's expected
@@ -513,6 +527,14 @@ def run_monte_carlo(
     value across paths (NumPy's linear percentile). Worst is the 10th,
     median is the 50th, and best is the 90th. A percentile at one age is
     not the later life of the same simulated path.
+
+    ``frame.attrs["retirement_confidence"]`` is the share of paths, from
+    0 to 1, whose balance stays at or above zero at every year-end from
+    the first retirement year through the end, after retirement spending
+    is withdrawn. If retirement falls outside this projection, it is the
+    share of paths with a positive balance at the final age.
+    ``frame.attrs["confidence_covers_retirement"]`` is true when the
+    retirement-window rule was used.
     """
     assets = _as_float("current_assets", current_assets)
     income = _as_float("annual_income", annual_income)
@@ -575,6 +597,12 @@ def run_monte_carlo(
             if draw_rate < 0.0 or draw_rate > 1.0:
                 raise ValueError("retirement_drawdown must be a fraction from 0 to 1")
 
+    spending_target: float | None = None
+    if retirement_spending is not None:
+        spending_target = _as_float("retirement_spending", retirement_spending)
+        if spending_target < 0.0:
+            raise ValueError("retirement_spending must be >= 0")
+
     retirement_growth: float | None = None
     if retire_at is not None and retirement_return_rate is not None:
         retirement_growth = _as_float("retirement_return_rate", retirement_return_rate)
@@ -593,11 +621,15 @@ def run_monte_carlo(
     portfolio = np.full(path_count, assets, dtype=float)
     values = np.empty((n_years + 1, path_count), dtype=float)
     values[0] = portfolio
-    retirement_base: np.ndarray | None = None
+    retirement_base: np.ndarray | float | None = None
     for year in range(1, n_years + 1):
         if retire_at is not None and year >= retire_at:
             if retirement_base is None:
-                retirement_base = draw_rate * portfolio
+                # A dollar target replaces the percent. The two are not added.
+                if spending_target is not None:
+                    retirement_base = spending_target
+                else:
+                    retirement_base = draw_rate * portfolio
             spending = retirement_base * (1.0 + inflation) ** (year - retire_at)
             # The retirement withdrawal comes out of the portfolio through
             # the last projected year. Income does not offset it.
@@ -647,4 +679,12 @@ def run_monte_carlo(
     ordered = float(frame["Worst"].iloc[-1]) <= float(frame["Median"].iloc[-1]) <= float(frame["Best"].iloc[-1])
     if not ordered:
         raise RuntimeError("Monte Carlo percentiles are out of order")
+    if retire_at is None:
+        covered = values[-1] > 0.0
+        covers_retirement = False
+    else:
+        covered = np.all(values[retire_at:] >= 0.0, axis=0)
+        covers_retirement = True
+    frame.attrs["retirement_confidence"] = float(np.mean(covered))
+    frame.attrs["confidence_covers_retirement"] = covers_retirement
     return frame
