@@ -9,10 +9,17 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from engine import (
+    MONTE_CARLO_BEST_PERCENTILE,
+    MONTE_CARLO_MEDIAN_PERCENTILE,
+    MONTE_CARLO_PATHS,
+    MONTE_CARLO_SEED,
+    MONTE_CARLO_VOLATILITY,
+    MONTE_CARLO_WORST_PERCENTILE,
     blend_cash_reserve,
     calculate_risk_score,
     get_asset_allocation,
     house_cash_reserve,
+    run_monte_carlo,
     run_wealth_projection,
 )
 
@@ -227,21 +234,23 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
     if house_year is not None and house_purchase > 0 and house_year <= horizon:
         extra = {house_year: house_purchase}
 
-    frame = run_wealth_projection(
-        current_assets=inputs["current_assets"],
-        annual_income=inputs["annual_income"],
-        savings_rate=savings_rate,
-        return_rate=pre_return,
-        retirement_return_rate=post_return if retire_year is not None else None,
-        inflation_rate=inflation_rate,
-        savings_growth_rate=savings_growth,
-        years=horizon,
-        annual_spending=pre_retirement_spending,
-        age=age,
-        extra_outflows=extra,
-        retirement_year=retire_year,
-        retirement_drawdown=drawdown if retire_year is not None else None,
-    )
+    projection_kwargs = {
+        "current_assets": inputs["current_assets"],
+        "annual_income": inputs["annual_income"],
+        "savings_rate": savings_rate,
+        "return_rate": pre_return,
+        "retirement_return_rate": post_return if retire_year is not None else None,
+        "inflation_rate": inflation_rate,
+        "savings_growth_rate": savings_growth,
+        "years": horizon,
+        "annual_spending": pre_retirement_spending,
+        "age": age,
+        "extra_outflows": extra,
+        "retirement_year": retire_year,
+        "retirement_drawdown": drawdown if retire_year is not None else None,
+    }
+    frame = run_wealth_projection(**projection_kwargs)
+    scenarios = run_monte_carlo(**projection_kwargs)
     return {
         "weights": weights,
         "post_weights": post_weights,
@@ -251,6 +260,7 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
         "post_horizon": post_horizon,
         "post_age": post_age,
         "frame": frame,
+        "scenarios": scenarios,
         "return_rate": pre_return,
         "post_return_rate": post_return,
         "pre_retirement_spending": pre_retirement_spending,
@@ -432,6 +442,38 @@ def _axis_end(frame: pd.DataFrame, life_expectancy: int) -> int:
     return max(last_age, int(life_expectancy))
 
 
+def _scenario_chart(scenarios: pd.DataFrame, start_age: int, axis_end: int) -> go.Figure:
+    series = (
+        ("Worst", f"Worst ({MONTE_CARLO_WORST_PERCENTILE}th percentile)", "#b85c38"),
+        ("Median", f"Median ({MONTE_CARLO_MEDIAN_PERCENTILE}th percentile)", "#1f4e79"),
+        ("Best", f"Best ({MONTE_CARLO_BEST_PERCENTILE}th percentile)", "#2e86ab"),
+    )
+    fig = go.Figure()
+    for column, label, color in series:
+        fig.add_trace(
+            go.Scatter(
+                x=scenarios["Age"],
+                y=scenarios[column],
+                name=label,
+                mode="lines",
+                line=dict(color=color, width=2.5),
+                hovertemplate=f"{label}<br>Age %{{x}}<br>Portfolio %{{y:$,.0f}}<extra></extra>",
+            )
+        )
+    fig.update_layout(
+        template="plotly_white",
+        title="Monte Carlo scenarios",
+        xaxis_title="Age",
+        yaxis_title="Portfolio value",
+        yaxis_tickprefix="$",
+        yaxis_tickformat=",.0f",
+        xaxis_range=[start_age, axis_end],
+        legend_title_text="",
+        margin=dict(t=50, b=40, l=70, r=20),
+    )
+    return fig
+
+
 def _mark_age(fig: go.Figure, age: int, label: str, color: str) -> None:
     fig.add_vline(
         x=age,
@@ -490,6 +532,47 @@ def _mix_heading(title: str, caption: str) -> None:
         ),
         unsafe_allow_html=True,
     )
+
+
+def _portfolio_at_age(frame: pd.DataFrame, age: int) -> float | None:
+    rows = frame.loc[frame["Age"] == age, "Portfolio Value"]
+    if rows.empty:
+        return None
+    return float(rows.iloc[0])
+
+
+def render_summary(plan: dict[str, object]) -> None:
+    """Headline numbers above the mix pies. Streamlit metrics follow the theme."""
+    frame = plan["frame"]
+    scenarios = plan["scenarios"]
+    assert isinstance(frame, pd.DataFrame)
+    assert isinstance(scenarios, pd.DataFrame)
+    life = int(plan["life_expectancy"])
+    end_age = int(frame["Age"].iloc[-1])
+    at_life = float(frame["Portfolio Value"].iloc[-1])
+    median_at_end = float(scenarios["Median"].iloc[-1])
+    retirement_age = plan["retirement_age"]
+    if isinstance(retirement_age, int):
+        age_text = str(retirement_age)
+        at_retirement = _portfolio_at_age(frame, retirement_age)
+        retirement_text = money(at_retirement) if at_retirement is not None else "—"
+    else:
+        age_text = "—"
+        retirement_text = "—"
+    end_name = "life expectancy" if end_age == life else f"age {end_age}"
+
+    with st.container(border=True):
+        st.markdown("**Summary**")
+        age_col, nest_col, end_col, median_col = st.columns(4)
+        age_col.metric("Retirement age", age_text)
+        nest_col.metric("Portfolio at retirement", retirement_text)
+        end_col.metric(f"Portfolio at {end_name}", money(at_life))
+        median_col.metric("Median outcome", money(median_at_end))
+        st.caption(
+            "Illustrative, not a forecast. Retirement age and both portfolio figures "
+            f"come from the illustrated projection. Median outcome is the {MONTE_CARLO_MEDIAN_PERCENTILE}th "
+            f"percentile of {MONTE_CARLO_PATHS} Monte Carlo paths at {end_name}."
+        )
 
 
 def render_allocation(inputs: dict[str, InputValue], plan: dict[str, object]) -> None:
@@ -635,6 +718,25 @@ def render_projection(inputs: dict[str, InputValue], plan: dict[str, object]) ->
     st.plotly_chart(value_chart, width="stretch")
     st.plotly_chart(flow_chart, width="stretch")
 
+    scenarios = plan["scenarios"]
+    assert isinstance(scenarios, pd.DataFrame)
+    scenario_chart = _scenario_chart(scenarios, start_age, axis_end)
+    if isinstance(retirement_age, int) and start_age < retirement_age <= axis_end:
+        _mark_age(scenario_chart, retirement_age, "Retirement", "#6c9a8b")
+    if house_year is not None:
+        house_age = start_age + int(house_year)
+        if start_age < house_age <= axis_end:
+            _mark_age(scenario_chart, house_age, "House", "#c4a35a")
+    st.plotly_chart(scenario_chart, width="stretch")
+    st.caption(
+        "Illustrative, not a forecast. "
+        f"{MONTE_CARLO_PATHS} paths add normal noise with a {MONTE_CARLO_VOLATILITY:.0%} "
+        "standard deviation around the same returns, and each year's return stays at or above -100%. "
+        f"Worst, median, and best are the {MONTE_CARLO_WORST_PERCENTILE}th, "
+        f"{MONTE_CARLO_MEDIAN_PERCENTILE}th, and {MONTE_CARLO_BEST_PERCENTILE}th percentiles "
+        f"across paths at each age. Seed {MONTE_CARLO_SEED} keeps the same inputs on the same paths."
+    )
+
     ending = float(portfolio.iloc[-1])
     notes = [f"Ending portfolio value at age {axis_end}: {money(ending)}."]
     if house_year is not None and float(plan["house_purchase"]) > 0:
@@ -663,6 +765,7 @@ def render_projection(inputs: dict[str, InputValue], plan: dict[str, object]) ->
 - **Life expectancy.** Charts plot {years} years, from age {start_age} through {axis_end}.
 - **Before retirement.** Spending starts at {PRE_RETIREMENT_SPENDING:.0%} of today's assets. The savings rate stays at {present}% of income. Only the dollar contribution grows {plan["savings_growth_percent"]}% a year.
 - **Retirement drawdown.** {plan["drawdown_percent"]}% of the portfolio at the start of retirement, withdrawn every year after that and inflated through life expectancy. Savings growth stops there. Income does not offset those withdrawals.
+- **Monte Carlo.** {MONTE_CARLO_PATHS} paths add normal noise with a {MONTE_CARLO_VOLATILITY:.0%} standard deviation around those returns. Worst, median, and best are the {MONTE_CARLO_WORST_PERCENTILE}th, {MONTE_CARLO_MEDIAN_PERCENTILE}th, and {MONTE_CARLO_BEST_PERCENTILE}th percentiles at each age. Seed {MONTE_CARLO_SEED}. Illustrative, not a forecast.
             """
         )
 
@@ -682,6 +785,7 @@ def main() -> None:
 
     inputs = render_sidebar()
     plan = build_plan(inputs)
+    render_summary(plan)
     render_allocation(inputs, plan)
     render_projection(inputs, plan)
 

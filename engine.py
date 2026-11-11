@@ -1,4 +1,4 @@
-"""Deterministic allocation and wealth-projection helpers.
+"""Allocation and wealth-projection helpers.
 
 Illustrative only: not a recommendation to buy or sell any investment.
 """
@@ -463,4 +463,188 @@ def run_wealth_projection(
     expected = ["Year", "Age", "Portfolio Value", "Contributions/Drawdowns"]
     if list(frame.columns) != expected or len(frame) != n_years + 1:
         raise RuntimeError("projection frame does not match the year-0 convention")
+    return frame
+
+
+# Illustrative Monte Carlo. The seed is fixed so one set of inputs always
+# draws the same paths. Volatility is annual noise around the projection's
+# return, not a forecast of market risk.
+MONTE_CARLO_PATHS = 500
+MONTE_CARLO_SEED = 6580
+MONTE_CARLO_VOLATILITY = 0.10
+MONTE_CARLO_WORST_PERCENTILE = 10
+MONTE_CARLO_MEDIAN_PERCENTILE = 50
+MONTE_CARLO_BEST_PERCENTILE = 90
+
+
+def run_monte_carlo(
+    current_assets,
+    annual_income,
+    savings_rate,
+    return_rate,
+    inflation_rate,
+    years,
+    annual_spending,
+    age=35,
+    extra_outflows=None,
+    retirement_year=None,
+    retirement_drawdown=None,
+    savings_growth_rate=0.0,
+    retirement_return_rate=None,
+    n_paths=MONTE_CARLO_PATHS,
+    volatility=MONTE_CARLO_VOLATILITY,
+    seed=MONTE_CARLO_SEED,
+) -> pd.DataFrame:
+    """Project many noisy copies of :func:`run_wealth_projection`.
+
+    Cash flows, the retirement drawdown, savings growth, and any extra
+    outflows follow that function. The only change is the return: each
+    path and year draws an independent normal shock with mean 0 and
+    standard deviation ``volatility``, adds it to that year's expected
+    return (the pre-retirement return, or the post-retirement return once
+    retirement spending has started), and floors the result at -100%.
+
+    ``n_paths`` paths are drawn from ``numpy.random.default_rng(seed)``.
+    The seed is fixed by default, so the same inputs rebuild the same paths.
+
+    The frame has one row for year 0 plus one row per projected year.
+    Columns, in order: Year, Age, Worst, Median, Best. At each age those
+    three values are the 10th, 50th, and 90th percentiles of portfolio
+    value across paths (NumPy's linear percentile). Worst is the 10th,
+    median is the 50th, and best is the 90th. A percentile at one age is
+    not the later life of the same simulated path.
+    """
+    assets = _as_float("current_assets", current_assets)
+    income = _as_float("annual_income", annual_income)
+    save_rate = _as_float("savings_rate", savings_rate)
+    growth = _as_float("return_rate", return_rate)
+    inflation = _as_float("inflation_rate", inflation_rate)
+    spend = _as_float("annual_spending", annual_spending)
+    start_age = _as_float("age", age)
+    n_years = _as_int("years", years, minimum=1)
+    path_count = _as_int("n_paths", n_paths, minimum=1)
+    noise = _as_float("volatility", volatility)
+    draw_seed = _as_int("seed", seed, minimum=0)
+
+    if assets < 0:
+        raise ValueError("current_assets must be >= 0")
+    if income < 0:
+        raise ValueError("annual_income must be >= 0")
+    if spend < 0:
+        raise ValueError("annual_spending must be >= 0")
+    if start_age < 0:
+        raise ValueError("age must be >= 0")
+    if save_rate < 0.0 or save_rate > 1.0:
+        raise ValueError("savings_rate must be a fraction from 0 to 1")
+    if growth < -1.0:
+        raise ValueError("return_rate must be >= -1")
+    if inflation < -1.0:
+        raise ValueError("inflation_rate must be >= -1")
+    if noise < 0.0:
+        raise ValueError("volatility must be >= 0")
+    savings_growth = _as_float("savings_growth_rate", savings_growth_rate)
+    if savings_growth < -1.0:
+        raise ValueError("savings_growth_rate must be >= -1")
+
+    outflows: dict[int, float] = {}
+    if extra_outflows is not None:
+        try:
+            pairs = extra_outflows.items()
+        except AttributeError as exc:
+            raise ValueError("extra_outflows must map years to dollar amounts") from exc
+        for year, amount in pairs:
+            year_num = _as_int("extra_outflows year", year, minimum=1)
+            dollars = _as_float("extra_outflows amount", amount)
+            if dollars < 0.0:
+                raise ValueError("extra_outflows amounts must be >= 0")
+            if year_num > n_years:
+                raise ValueError("extra_outflows year must fall within the projection")
+            outflows[year_num] = dollars
+
+    retire_at: int | None = None
+    draw_rate = 0.0
+    if retirement_year is not None:
+        retire_at = _as_int("retirement_year", retirement_year, minimum=1)
+        if retire_at > n_years:
+            retire_at = None
+        else:
+            draw_rate = _as_float(
+                "retirement_drawdown",
+                0.0 if retirement_drawdown is None else retirement_drawdown,
+            )
+            if draw_rate < 0.0 or draw_rate > 1.0:
+                raise ValueError("retirement_drawdown must be a fraction from 0 to 1")
+
+    retirement_growth: float | None = None
+    if retire_at is not None and retirement_return_rate is not None:
+        retirement_growth = _as_float("retirement_return_rate", retirement_return_rate)
+        if retirement_growth < -1.0:
+            raise ValueError("retirement_return_rate must be >= -1")
+
+    rng = np.random.default_rng(draw_seed)
+    shocks = rng.normal(0.0, noise, size=(n_years, path_count))
+    expected = np.full(n_years, growth, dtype=float)
+    if retire_at is not None and retirement_growth is not None:
+        expected[retire_at - 1 :] = retirement_growth
+    returns = expected[:, None] + shocks
+    np.maximum(returns, -1.0, out=returns)
+
+    savings_0 = save_rate * income
+    portfolio = np.full(path_count, assets, dtype=float)
+    values = np.empty((n_years + 1, path_count), dtype=float)
+    values[0] = portfolio
+    retirement_base: np.ndarray | None = None
+    for year in range(1, n_years + 1):
+        if retire_at is not None and year >= retire_at:
+            if retirement_base is None:
+                retirement_base = draw_rate * portfolio
+            spending = retirement_base * (1.0 + inflation) ** (year - retire_at)
+            # The retirement withdrawal comes out of the portfolio through
+            # the last projected year. Income does not offset it.
+            cashflow = -spending
+        else:
+            spending = spend * (1.0 + inflation) ** (year - 1)
+            # Grow the dollar contribution. The savings-rate percentage stays fixed.
+            planned_savings = savings_0 * (1.0 + savings_growth) ** (year - 1)
+            if income >= spending:
+                # Income covers spending, so contribute this year's savings,
+                # but never more than what is left after spending.
+                cashflow = min(planned_savings, income - spending)
+            else:
+                # Spending has grown past income and therefore past savings.
+                cashflow = income - spending
+        cashflow = cashflow - outflows.get(year, 0.0)
+        portfolio = portfolio * (1.0 + returns[year - 1]) + cashflow
+        values[year] = portfolio
+
+    worst, median, best = np.percentile(
+        values,
+        [
+            MONTE_CARLO_WORST_PERCENTILE,
+            MONTE_CARLO_MEDIAN_PERCENTILE,
+            MONTE_CARLO_BEST_PERCENTILE,
+        ],
+        axis=1,
+    )
+    year_index = np.arange(n_years + 1, dtype=int)
+    if start_age.is_integer():
+        ages: np.ndarray = year_index + int(start_age)
+    else:
+        ages = year_index.astype(float) + start_age
+
+    frame = pd.DataFrame(
+        {
+            "Year": year_index,
+            "Age": ages,
+            "Worst": np.asarray(worst, dtype=float),
+            "Median": np.asarray(median, dtype=float),
+            "Best": np.asarray(best, dtype=float),
+        }
+    )
+    expected_columns = ["Year", "Age", "Worst", "Median", "Best"]
+    if list(frame.columns) != expected_columns or len(frame) != n_years + 1:
+        raise RuntimeError("Monte Carlo frame does not match the year-0 convention")
+    ordered = float(frame["Worst"].iloc[-1]) <= float(frame["Median"].iloc[-1]) <= float(frame["Best"].iloc[-1])
+    if not ordered:
+        raise RuntimeError("Monte Carlo percentiles are out of order")
     return frame
