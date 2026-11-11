@@ -18,15 +18,30 @@ _BUCKETS: tuple[str, ...] = (
     "Cash/Short-Term",
 )
 
-# Integer percents. Each row sums to 100. Score 1 is bond/cash-heavy;
-# score 5 is equity-heavy. The largest bucket absorbs float residual so
-# the returned weights sum to exactly 1.0.
+# Illustrative nominal returns used to blend a portfolio's expected return.
+# Bonds stay at 3.5% and cash at 2%, the previous documented assumptions.
+ILLUSTRATIVE_ASSET_RETURN: dict[str, float] = {
+    "US Equities": 0.10,
+    "Int'l Equities": 0.07,
+    "Bonds": 0.035,
+    "Cash/Short-Term": 0.020,
+}
+
+# Integer percents. Each row sums to 100. Score 1 is the old conservative
+# mix and score 10 is the old aggressive mix. Scores 2–9 are the straight
+# line between those two. The largest bucket absorbs float residual so the
+# returned weights sum to exactly 1.0.
 _GLIDE_PERCENT: dict[int, tuple[int, int, int, int]] = {
     1: (15, 5, 60, 20),
-    2: (30, 10, 50, 10),
-    3: (40, 15, 40, 5),
-    4: (50, 20, 25, 5),
-    5: (60, 25, 15, 0),
+    2: (20, 7, 55, 18),
+    3: (25, 9, 50, 16),
+    4: (30, 12, 45, 13),
+    5: (35, 14, 40, 11),
+    6: (40, 16, 35, 9),
+    7: (45, 18, 30, 7),
+    8: (50, 21, 25, 4),
+    9: (55, 23, 20, 2),
+    10: (60, 25, 15, 0),
 }
 
 # Goals whose horizon is under 3 years. Any of these is 100% cash,
@@ -54,18 +69,19 @@ _LONG_HORIZON_GOALS: frozenset[str] = frozenset(
     }
 )
 
+# Old 1–5 labels, stretched onto 1–10: 1 + (old - 1) * 9 / 4.
 _ATTITUDE_LABELS: dict[str, float] = {
     "very conservative": 1.0,
-    "conservative": 2.0,
-    "moderately conservative": 2.0,
-    "low": 2.0,
-    "moderate": 3.0,
-    "balanced": 3.0,
-    "medium": 3.0,
-    "aggressive": 4.0,
-    "moderately aggressive": 4.0,
-    "high": 4.0,
-    "very aggressive": 5.0,
+    "conservative": 3.25,
+    "moderately conservative": 3.25,
+    "low": 3.25,
+    "moderate": 5.5,
+    "balanced": 5.5,
+    "medium": 5.5,
+    "aggressive": 7.75,
+    "moderately aggressive": 7.75,
+    "high": 7.75,
+    "very aggressive": 10.0,
 }
 
 
@@ -97,7 +113,7 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 def _round_half_up(value: float) -> int:
-    """Round ties away from zero. Inputs here are in [1, 5]."""
+    """Round ties away from zero. Inputs here are in [1, 10]."""
     return int(math.floor(value + 0.5))
 
 
@@ -107,7 +123,7 @@ def _normalize_token(text: str) -> str:
 
 
 def _attitude_component(risk_attitude: object) -> float:
-    """Map a 1–5 number or a documented label onto the attitude component."""
+    """Map a 1–10 number or a documented label onto the attitude component."""
     if isinstance(risk_attitude, str):
         label = _normalize_token(risk_attitude)
         if label in _ATTITUDE_LABELS:
@@ -117,15 +133,15 @@ def _attitude_component(risk_attitude: object) -> float:
         except ValueError:
             known = "very conservative, conservative, moderate, aggressive, very aggressive"
             raise ValueError(
-                "risk_attitude must be a number from 1 to 5 "
+                "risk_attitude must be a number from 1 to 10 "
                 f"or one of: {known}"
             ) from None
         if not math.isfinite(number):
             raise ValueError("risk_attitude must be finite")
     else:
         number = _as_float("risk_attitude", risk_attitude)
-    if number < 1.0 or number > 5.0:
-        raise ValueError("risk_attitude must be from 1 (lowest) to 5 (highest)")
+    if number < 1.0 or number > 10.0:
+        raise ValueError("risk_attitude must be from 1 (lowest) to 10 (highest)")
     return number
 
 
@@ -159,23 +175,24 @@ def _weights_from_percents(percents: tuple[int, int, int, int]) -> dict[str, flo
 
 
 def calculate_risk_score(age, risk_attitude, investment_horizon) -> int:
-    """Return a risk score from 1 (Conservative) to 5 (Aggressive).
+    """Return a risk score from 1 (Conservative) to 10 (Aggressive).
 
-    ``risk_attitude`` is a number from 1 to 5 (1 = lowest tolerance, 5 =
-    highest; values such as 3.5 are allowed) or a label: very conservative
-    (1), conservative (2), moderate (3), aggressive (4), very aggressive
-    (5). Case, hyphens, and underscores do not matter. Aliases: low (2),
-    balanced or medium (3), high (4), moderately conservative (2),
-    moderately aggressive (4). A numeric string on the same 1–5 scale is
-    accepted.
+    ``risk_attitude`` is a number from 1 to 10 (1 = lowest tolerance, 10 =
+    highest; values such as 5.5 are allowed) or a label stretched from the
+    old 1–5 scale: very conservative (1), conservative (3.25), moderate
+    (5.5), aggressive (7.75), very aggressive (10). Case, hyphens, and
+    underscores do not matter. Aliases: low (3.25), balanced or medium
+    (5.5), high (7.75), moderately conservative (3.25), moderately
+    aggressive (7.75). A numeric string on the same 1–10 scale is accepted.
 
-    Three components, each on a 1–5 scale, are averaged, rounded half up,
-    and clamped to 1–5. Younger age, a higher risk attitude, and a longer
-    horizon each raise the result.
+    Three components, each on a 1–10 scale, are averaged, rounded half up,
+    and clamped to 1–10. Younger age, a higher risk attitude, and a longer
+    horizon each raise the result. The 1–10 components are the old 1–5
+    components stretched with ``1 + (old - 1) * 9 / 4``.
 
-    - Age: 5 at age 30 or younger, then minus 1 per 10 years, floored at 1.
-    - Risk attitude: the 1–5 scale above.
-    - Horizon: 1 at 0 years, plus 1 per 5 years, capped at 5 (20+ years).
+    - Age: 10 at age 30 or younger, then down to 1 at age 70.
+    - Risk attitude: the 1–10 scale above.
+    - Horizon: 1 at 0 years, rising to 10 at 20 years or more.
 
     ``age`` and ``investment_horizon`` are years and must be finite and >= 0.
     """
@@ -186,11 +203,11 @@ def calculate_risk_score(age, risk_attitude, investment_horizon) -> int:
     if horizon_years < 0:
         raise ValueError("investment_horizon must be >= 0")
 
-    age_score = _clamp(5.0 - (age_years - 30.0) / 10.0, 1.0, 5.0)
-    horizon_score = _clamp(1.0 + horizon_years / 5.0, 1.0, 5.0)
+    age_score = _clamp(10.0 - (age_years - 30.0) * 9.0 / 40.0, 1.0, 10.0)
+    horizon_score = _clamp(1.0 + horizon_years * 9.0 / 20.0, 1.0, 10.0)
     attitude_score = _attitude_component(risk_attitude)
     raw = (age_score + horizon_score + attitude_score) / 3.0
-    return int(_clamp(float(_round_half_up(raw)), 1.0, 5.0))
+    return int(_clamp(float(_round_half_up(raw)), 1.0, 10.0))
 
 
 def get_asset_allocation(risk_score, goal_type) -> dict:
@@ -209,8 +226,9 @@ def get_asset_allocation(risk_score, goal_type) -> dict:
     - short_term
 
     Longer goals use a glide path from conservative (score 1: 20% equities,
-    80% bonds and cash) to aggressive (score 5: 85% equities, 15% bonds,
-    no cash):
+    80% bonds and cash) to aggressive (score 10: 85% equities, 15% bonds,
+    no cash). Scores between those ends are the straight line from the old
+    1–5 glide:
 
     - retirement
     - education
@@ -218,7 +236,7 @@ def get_asset_allocation(risk_score, goal_type) -> dict:
     - general
 
     Matching ignores case, spaces, hyphens, and underscores. ``risk_score``
-    must be an integer from 1 to 5. A short-horizon goal does not use it to
+    must be an integer from 1 to 10. A short-horizon goal does not use it to
     set the mix. Any other ``goal_type`` raises ValueError. Weights that do
     not sum to 1.0 raise ValueError.
     """
@@ -233,10 +251,10 @@ def get_asset_allocation(risk_score, goal_type) -> dict:
 
     score = _as_float("risk_score", risk_score)
     if not score.is_integer():
-        raise ValueError("risk_score must be an integer from 1 to 5")
+        raise ValueError("risk_score must be an integer from 1 to 10")
     score_int = int(score)
     if score_int not in _GLIDE_PERCENT:
-        raise ValueError("risk_score must be an integer from 1 to 5")
+        raise ValueError("risk_score must be an integer from 1 to 10")
     if goal in _SHORT_HORIZON_GOALS:
         return _weights_from_percents((0, 0, 0, 100))
     return _weights_from_percents(_GLIDE_PERCENT[score_int])

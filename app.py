@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from engine import (
+    ILLUSTRATIVE_ASSET_RETURN,
     MONTE_CARLO_BEST_PERCENTILE,
     MONTE_CARLO_MEDIAN_PERCENTILE,
     MONTE_CARLO_PATHS,
@@ -31,13 +32,6 @@ ASSET_COLORS = {
     "Cash/Short-Term": "#c4a35a",
 }
 
-# Fixed nominal inputs used only to choose the rates passed into the engine.
-ILLUSTRATIVE_ASSET_RETURN = {
-    "US Equities": 0.070,
-    "Int'l Equities": 0.065,
-    "Bonds": 0.035,
-    "Cash/Short-Term": 0.020,
-}
 INFLATION_RATE = 0.025
 # Pre-retirement living-cost sketch. Retirement replaces this with the dollar spending target.
 PRE_RETIREMENT_SPENDING = 0.04
@@ -65,11 +59,11 @@ DEFAULTS: dict[str, InputValue] = {
     "retirement_timeline": 30,
     "goal_type": "Retirement",
     "goal_timeline": 30,
-    "pre_retirement_risk": 3,
-    "post_retirement_risk": 2,
+    "pre_retirement_risk": 5,
+    "post_retirement_risk": 3,
 }
 
-# Pre-retirement risk stays 3. Post-retirement risk defaults to 2.
+# Pre-retirement risk defaults to 5. Post-retirement risk defaults to 3.
 # Life expectancy 95. Desired retirement spending is the dollar target.
 # The drawdown percent stays on the sidebar and is not added to that target.
 PRESETS: dict[str, dict[str, InputValue]] = {
@@ -88,8 +82,8 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "retirement_timeline": 30,
         "goal_type": "Retirement",
         "goal_timeline": 30,
-        "pre_retirement_risk": 3,
-        "post_retirement_risk": 2,
+        "pre_retirement_risk": 5,
+        "post_retirement_risk": 3,
     },
     "55-year-old retirement investor": {
         "age": 55,
@@ -106,8 +100,8 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "retirement_timeline": 10,
         "goal_type": "Retirement",
         "goal_timeline": 10,
-        "pre_retirement_risk": 3,
-        "post_retirement_risk": 2,
+        "pre_retirement_risk": 5,
+        "post_retirement_risk": 3,
     },
     "70-year-old retiree": {
         "age": 70,
@@ -124,8 +118,8 @@ PRESETS: dict[str, dict[str, InputValue]] = {
         "retirement_timeline": 0,
         "goal_type": "Retirement",
         "goal_timeline": 0,
-        "pre_retirement_risk": 3,
-        "post_retirement_risk": 2,
+        "pre_retirement_risk": 5,
+        "post_retirement_risk": 3,
     },
 }
 
@@ -229,8 +223,8 @@ def build_plan(inputs: dict[str, InputValue]) -> dict[str, object]:
 
     post_age = age if retirement_age is None else retirement_age
     post_horizon = max(0, life - post_age)
-    # The post-retirement control is the allocation score itself, so 2 stays
-    # the conservative mix and 5 stays the aggressive mix.
+    # The post-retirement control is the allocation score itself, so 3 stays
+    # a conservative mix and 10 stays the aggressive mix.
     post_score = int(inputs["post_retirement_risk"])
     post_weights = get_asset_allocation(post_score, "retirement")
     pre_return = illustrative_return(weights)
@@ -427,15 +421,15 @@ def render_sidebar() -> dict[str, InputValue]:
     pre_retirement_risk = st.sidebar.slider(
         "Pre-retirement risk",
         min_value=1,
-        max_value=5,
-        help="1 is the lowest tolerance for loss and 5 is the highest. Shapes the mix from now until retirement, with your current age and the pre-retirement horizon.",
+        max_value=10,
+        help="1 is the lowest tolerance for loss and 10 is the highest. Shapes the mix from now until retirement, with your current age and the pre-retirement horizon.",
         key="pre_retirement_risk",
     )
     post_retirement_risk = st.sidebar.slider(
         "Post-retirement risk",
         min_value=1,
-        max_value=5,
-        help="1 is the conservative mix and 5 is the aggressive mix. Applied at retirement and held through life expectancy. Default is 2.",
+        max_value=10,
+        help="1 is the conservative mix and 10 is the aggressive mix. Applied at retirement and held through life expectancy. Default is 3.",
         key="post_retirement_risk",
     )
 
@@ -620,7 +614,7 @@ def render_allocation(inputs: dict[str, InputValue], plan: dict[str, object]) ->
         _mix_heading(
             "Pre-retirement",
             (
-                f"Risk score {plan['risk_score']} of 5, from pre-retirement risk "
+                f"Risk score {plan['risk_score']} of 10, from pre-retirement risk "
                 f"{inputs['pre_retirement_risk']}, age {inputs['age']}, and a "
                 f"{plan['risk_horizon']}-year horizon. Held until retirement."
             ),
@@ -640,7 +634,7 @@ def render_allocation(inputs: dict[str, InputValue], plan: dict[str, object]) ->
         _mix_heading(
             "Post-retirement",
             (
-                f"Allocation score {plan['post_risk_score']} of 5, the post-retirement risk you chose. "
+                f"Allocation score {plan['post_risk_score']} of 10, the post-retirement risk you chose. "
                 "Held from retirement age through life expectancy. "
                 "The house cash reserve is not in this mix."
             ),
